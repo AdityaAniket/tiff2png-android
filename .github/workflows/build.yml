@@ -1,0 +1,48 @@
+name: Build APK
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Set up Android SDK 36 & NDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install SDK 36, Build-Tools, CMake & NDK
+        run: |
+          sdkmanager "platforms;android-36" "build-tools;36.0.0" "cmake;3.22.1" "ndk;28.0.13004108"
+
+      - name: Set up Gradle 8.14.8
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.14.8
+
+      - name: Build Release & Debug APKs
+        run: gradle assembleRelease assembleDebug --no-daemon
+
+      - name: Rename APKs
+        run: |
+          mkdir -p out-apks
+          cp app/build/outputs/apk/release/app-release.apk out-apks/TIFF-to-PNG16-v2.1-release.apk
+          cp app/build/outputs/apk/debug/app-debug.apk out-apks/TIFF-to-PNG16-v2.1-debug.apk
+
+      - name: Upload APKs
+        uses: actions/upload-artifact@v4
+        with:
+          name: TIFF-to-PNG16-v2.1-APKs
+          path: out-apks/*.apk
+          retention-days: 30
