@@ -1,4 +1,4 @@
-name: Build APK
+name: Build & Release APK
 
 on:
   push:
@@ -8,6 +8,8 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
 
     steps:
       - name: Checkout source
@@ -38,9 +40,23 @@ jobs:
           cp app/build/outputs/apk/release/app-release.apk out-apks/TIFF-to-PNG16-v2.1-release.apk
           cp app/build/outputs/apk/debug/app-debug.apk out-apks/TIFF-to-PNG16-v2.1-debug.apk
 
-      - name: Upload APKs
+      - name: Upload APKs Artifact
         uses: actions/upload-artifact@v4
         with:
           name: TIFF-to-PNG16-v2.1-APKs
           path: out-apks/*.apk
           retention-days: 30
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v2.1
+          name: TIFF to PNG16 v2.1 (48-bit Display P3)
+          body: |
+            - 48-bit (16-bit/ch) Display P3 lossless PNG output (`iCCP` + `cICP`)
+            - ARM64 NEON + zlib level-4 acceleration
+            - Monochrome AMOLED UI with tactile buttons and typewriter logs
+            - Targets Android 16 (API 36), 16 KB page-aligned
+          files: |
+            out-apks/TIFF-to-PNG16-v2.1-release.apk
+            out-apks/TIFF-to-PNG16-v2.1-debug.apk
