@@ -19,12 +19,10 @@ jobs:
           distribution: temurin
           java-version: 17
 
-      - name: Set up Android SDK 36 & NDK
-        uses: android-actions/setup-android@v3
-
-      - name: Install SDK 36, Build-Tools, CMake & NDK
+      - name: Accept Licenses & Install SDK 36, CMake & NDK
         run: |
-          sdkmanager "platforms;android-36" "build-tools;36.0.0" "cmake;3.22.1" "ndk;28.0.13004108"
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;36.0.0" "cmake;3.22.1" "ndk;28.0.13004108"
 
       - name: Set up Gradle 8.14.8
         uses: gradle/actions/setup-gradle@v4
