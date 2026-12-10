@@ -1,6 +1,6 @@
 // Offline TIFF -> 48-bit (16-bit/ch) Display P3 PNG engine, tuned for ARM64 NEON speed.
 // Converts/tags RGB/RGBA TIFFs into Display P3 with both cICP and iCCP ("Display P3"),
-// supports stripped & tiled TIFFs, LZW/Deflate/PackBits, and EXIF orientation.
+// supports stripped & tiled TIFFs, LZW/Deflate/PackBits, EXIF orientation, and GPS-only eXIf.
 #include <jni.h>
 #include <zlib.h>
 #include <sys/mman.h>
@@ -106,6 +106,7 @@ struct Img {
   const uint8_t* icc = nullptr; uint32_t iccn = 0;
   bool writeP3Cicp = false;
   string colorTag;
+  Buf exif;
 };
 
 static string detectColorSpace(const uint8_t* icc, uint32_t n) {
@@ -333,6 +334,93 @@ static void applyExifOrientation(Img& im, int orient) {
   im.w = nw; im.h = nh;
 }
 
+
+static Buf extractGpsExif(const uint8_t* d, size_t n, bool le, uint32_t gpsOff) {
+  if (!gpsOff || (uint64_t)gpsOff + 2 > n) return {};
+  auto u16 = [&](size_t o) -> uint16_t { return le ? (uint16_t)(d[o] | (d[o + 1] << 8)) : (uint16_t)((d[o] << 8) | d[o + 1]); };
+  auto u32 = [&](size_t o) -> uint32_t { return le ? ((uint32_t)u16(o) | ((uint32_t)u16(o + 2) << 16)) : (((uint32_t)u16(o) << 16) | u16(o + 2)); };
+
+  uint16_t cnt = u16(gpsOff);
+  if (cnt == 0 || cnt > 128 || (uint64_t)gpsOff + 2 + (uint64_t)cnt * 12 > n) return {};
+
+  static const int tsz[] = {0, 1, 1, 2, 4, 8, 1, 1, 2, 4, 8, 4, 8};
+  struct GpsTag { uint16_t tag, ty; uint32_t count; Buf data; };
+  vector<GpsTag> tags;
+  tags.reserve(cnt);
+
+  for (uint16_t i = 0; i < cnt; i++) {
+    size_t e = (size_t)gpsOff + 2 + (size_t)i * 12;
+    uint16_t tag = u16(e), ty = u16(e + 2);
+    uint32_t count = u32(e + 4);
+    if (ty == 0 || ty > 12 || count == 0 || count > 65536) continue;
+    uint64_t by64 = (uint64_t)tsz[ty] * count;
+    if (by64 == 0 || by64 > 65536) continue;
+    size_t by = (size_t)by64;
+    Buf data(by);
+    if (by <= 4) {
+      memcpy(data.data(), d + e + 8, by);
+    } else {
+      uint32_t off = u32(e + 8);
+      if ((uint64_t)off + by > n) continue;
+      memcpy(data.data(), d + off, by);
+    }
+    tags.push_back({tag, ty, count, std::move(data)});
+  }
+  if (tags.empty()) return {};
+
+  sort(tags.begin(), tags.end(), [](const GpsTag& a, const GpsTag& b) { return a.tag < b.tag; });
+  vector<GpsTag> uniq;
+  uniq.reserve(tags.size());
+  for (auto& t : tags) {
+    if (uniq.empty() || uniq.back().tag != t.tag) uniq.push_back(std::move(t));
+  }
+
+  const uint32_t ifd0Off = 8;
+  const uint32_t gpsIfdOff = ifd0Off + 2 + 2 * 12 + 4; // 38
+  const uint32_t dataStart = gpsIfdOff + 2 + (uint32_t)uniq.size() * 12 + 4;
+
+  Buf out(dataStart, 0);
+  auto wr16 = [&](size_t o, uint16_t v) {
+    if (le) { out[o] = (uint8_t)v; out[o + 1] = (uint8_t)(v >> 8); }
+    else    { out[o] = (uint8_t)(v >> 8); out[o + 1] = (uint8_t)v; }
+  };
+  auto wr32 = [&](size_t o, uint32_t v) {
+    if (le) { wr16(o, (uint16_t)v); wr16(o + 2, (uint16_t)(v >> 16)); }
+    else    { wr16(o, (uint16_t)(v >> 16)); wr16(o + 2, (uint16_t)v); }
+  };
+
+  // TIFF Header
+  if (le) { out[0] = 'I'; out[1] = 'I'; } else { out[0] = 'M'; out[1] = 'M'; }
+  wr16(2, 42);
+  wr32(4, ifd0Off);
+
+  // IFD0: Orientation=1 (0x0112) + GPSInfoIFDPointer (0x8825)
+  wr16(ifd0Off, 2);
+  wr16(ifd0Off + 2, 0x0112); wr16(ifd0Off + 4, 3); wr32(ifd0Off + 6, 1); wr16(ifd0Off + 10, 1);
+  wr16(ifd0Off + 14, 0x8825); wr16(ifd0Off + 16, 4); wr32(ifd0Off + 18, 1); wr32(ifd0Off + 22, gpsIfdOff);
+  wr32(ifd0Off + 26, 0);
+
+  // GPS IFD
+  wr16(gpsIfdOff, (uint16_t)uniq.size());
+  for (size_t i = 0; i < uniq.size(); i++) {
+    size_t e = gpsIfdOff + 2 + i * 12;
+    const auto& t = uniq[i];
+    wr16(e, t.tag);
+    wr16(e + 2, t.ty);
+    wr32(e + 4, t.count);
+    if (t.data.size() <= 4) {
+      memcpy(out.data() + e + 8, t.data.data(), t.data.size());
+    } else {
+      uint32_t valOff = (uint32_t)out.size();
+      wr32(e + 8, valOff);
+      out.insert(out.end(), t.data.begin(), t.data.end());
+      if (t.data.size() & 1) out.push_back(0);
+    }
+  }
+  wr32(gpsIfdOff + 2 + uniq.size() * 12, 0);
+  return out;
+}
+
 static Img decode(const uint8_t* d, size_t n) {
   if (n < 8) FAIL("Not a TIFF file");
   bool le = d[0] == 'I' && d[1] == 'I'; if (!le && !(d[0] == 'M' && d[1] == 'M')) FAIL("Not a TIFF file");
@@ -340,11 +428,11 @@ static Img decode(const uint8_t* d, size_t n) {
   auto u32 = [&](size_t o) -> uint32_t { return le ? u16(o) | u16(o + 2) << 16 : u16(o) << 16 | u16(o + 2); };
   if (u16(2) != 42) FAIL("BigTIFF unsupported");
   struct Tg { uint32_t off, cnt; int ty; }; map<int, Tg> T;
-  static const int sz[] = {0, 1, 1, 2, 4, 8, 1, 1, 2, 4, 8, 4, 8};
+  static const int sz[] = {0, 1, 1, 2, 4, 8, 1, 1, 2, 4, 8, 4, 8, 4};
   size_t ifd = u32(4); int ne = u16(ifd);
   for (int i = 0; i < ne; i++) {
     size_t e = ifd + 2 + (size_t)i * 12; int ty = u16(e + 2); uint32_t cnt = u32(e + 4);
-    size_t by = (ty < 13 ? sz[ty] : 1) * (size_t)cnt;
+    size_t by = (ty < 14 ? sz[ty] : 1) * (size_t)cnt;
     T[u16(e)] = {by > 4 ? u32(e + 8) : (uint32_t)(e + 8), cnt, ty};
   }
   auto arr = [&](int tag) {
@@ -427,6 +515,8 @@ static Img decode(const uint8_t* d, size_t n) {
   if (ic != T.end() && (uint64_t)ic->second.off + ic->second.cnt <= n) {
     im.icc = d + ic->second.off; im.iccn = ic->second.cnt;
   }
+  uint32_t gpsOff = g(34853, 0);
+  if (gpsOff) im.exif = extractGpsExif(d, n, le, gpsOff);
   im.w = (int)w; im.h = (int)h; im.ch = (int)spp; im.src = (int)bps;
   if (orient >= 2 && orient <= 8) applyExifOrientation(im, (int)orient);
   return im;
@@ -553,6 +643,10 @@ static string encode(Img& im, int fd) {
       put("iCCP", z.data(), pn + 2 + zl);
     }
 
+    if (!im.exif.empty()) {
+      put("eXIf", im.exif.data(), im.exif.size());
+    }
+
     const uint8_t zh[2] = {0x78, 0x01}; put("IDAT", zh, 2); uint32_t ad = 1;
     for (int b = 0; b < nb; b++) {
       unique_lock<mutex> l(mu); cv.wait(l, [&] { return res[b].ok || fin; });
@@ -564,7 +658,7 @@ static string encode(Img& im, int fd) {
     fsync(fd);
     pool.join();
     static const char* nm[] = {"", "G", "GA", "RGB", "RGBA"};
-    return to_string(w) + "x" + to_string(h) + " " + (im.colorTag.empty() ? ("16b " + string(nm[ch])) : im.colorTag);
+    return to_string(w) + "x" + to_string(h) + " " + (im.colorTag.empty() ? ("16b " + string(nm[ch])) : im.colorTag) + (im.exif.empty() ? "" : " +GPS");
   } catch (...) { pool.join(); throw; }
 }
 

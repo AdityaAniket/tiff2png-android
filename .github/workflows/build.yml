@@ -1,15 +1,16 @@
-name: Build & Release APK
+name: Build APK
 
 on:
   push:
     branches: [ main, master ]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
 
     steps:
       - name: Checkout source
@@ -21,9 +22,9 @@ jobs:
           distribution: temurin
           java-version: 17
 
-      - name: Accept Licenses & Install SDK 36, CMake & NDK
+      - name: Install SDK 36, Build-Tools, CMake & NDK
         run: |
-          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;36.0.0" "cmake;3.22.1" "ndk;28.0.13004108"
 
       - name: Set up Gradle 8.14.8
@@ -37,26 +38,19 @@ jobs:
       - name: Rename APKs
         run: |
           mkdir -p out-apks
-          cp app/build/outputs/apk/release/app-release.apk out-apks/TIFF-to-PNG16-v2.1-release.apk
-          cp app/build/outputs/apk/debug/app-debug.apk out-apks/TIFF-to-PNG16-v2.1-debug.apk
+          cp app/build/outputs/apk/release/app-release.apk out-apks/TIFF-to-PNG16-v2.2-release.apk
+          cp app/build/outputs/apk/debug/app-debug.apk out-apks/TIFF-to-PNG16-v2.2-debug.apk
 
-      - name: Upload APKs Artifact
+      - name: Upload APKs
         uses: actions/upload-artifact@v4
         with:
-          name: TIFF-to-PNG16-v2.1-APKs
+          name: TIFF-to-PNG16-v2.2-APKs
           path: out-apks/*.apk
           retention-days: 30
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v2.1
-          name: TIFF to PNG16 v2.1 (48-bit Display P3)
-          body: |
-            - 48-bit (16-bit/ch) Display P3 lossless PNG output (`iCCP` + `cICP`)
-            - ARM64 NEON + zlib level-4 acceleration
-            - Monochrome AMOLED UI with tactile buttons and typewriter logs
-            - Targets Android 16 (API 36), 16 KB page-aligned
-          files: |
-            out-apks/TIFF-to-PNG16-v2.1-release.apk
-            out-apks/TIFF-to-PNG16-v2.1-debug.apk
+          tag_name: v2.2
+          name: TIFF to PNG16 v2.2
+          files: out-apks/*.apk
